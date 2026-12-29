@@ -4,14 +4,19 @@ from tkinter import messagebox, filedialog
 import os
 import json
 import shutil
+import tempfile
+from pathlib import Path
 
-CONFIG_FILE = "config.json"
+CONFIG_FILE = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "OsuCappoSkinSwitcher" / "config.json"
+LEGACY_CONFIG = Path("config.json")
 SKIN_FOLDER_NAME = "Capoo Skin Edit Ver (All Mode) 1.5"
 current_lang = "zh"
 
 # 多语言词典
 lang_text = {
     "zh": {
+        "backup": "原素材备份：",
+        "save_error": "配置无法保存，本次选择仍有效。",
         "title": "osu! 皮肤分辨率切换器",
         "select_label": "请选择你的分辨率：",
         "skin_label": f"皮肤目录：{SKIN_FOLDER_NAME}",
@@ -27,6 +32,8 @@ lang_text = {
         "reselect": "重新选择 osu! 路径"
     },
     "en": {
+        "backup": "Originals saved in: ",
+        "save_error": "Settings could not be saved. Your selection will work for this session.",
         "title": "osu! Skin Resolution Switcher",
         "select_label": "Please select your screen resolution:",
         "skin_label": f"Skin Folder: {SKIN_FOLDER_NAME}",
@@ -52,48 +59,116 @@ def resource_path(relative_path):
 def lang(key):
     return lang_text[current_lang].get(key, key)
 
+def _read_config(path):
+    with path.open(encoding="utf-8-sig") as source:
+        data = json.load(source)
+    if not isinstance(data, dict) or not isinstance(data.get("osu_path"), str):
+        raise ValueError("Invalid osu! directory setting")
+    return data
+
+
 def load_config():
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+    for path in (CONFIG_FILE, LEGACY_CONFIG):
+        try:
+            return _read_config(path)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            break
     return {}
+
+
+def save_config(data):
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _read_config(CONFIG_FILE)
+    except FileNotFoundError:
+        pass
+    except ValueError:
+        with tempfile.NamedTemporaryFile(dir=CONFIG_FILE.parent, prefix="config-", suffix=".bak",
+                                         delete=False) as backup:
+            backup.write(CONFIG_FILE.read_bytes())
+    with tempfile.TemporaryDirectory(dir=CONFIG_FILE.parent) as stage:
+        pending = Path(stage) / CONFIG_FILE.name
+        pending.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(pending, CONFIG_FILE)
+
 
 def select_osu_path():
     while True:
         path = filedialog.askdirectory(title=lang("choose_osu"))
         if not path:
             return None
-        if not os.path.exists(os.path.join(path, "Skins")):
+        if not os.path.isdir(os.path.join(path, "Skins")):
             retry = messagebox.askretrycancel("Invalid", lang("invalid_dir"))
             if not retry:
                 return None
         else:
             config = {"osu_path": path}
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(config, f)
+            try:
+                save_config(config)
+            except OSError:
+                messagebox.showwarning(lang("title"), lang("save_error"))
             return config
 
-def switch_resolution(res):
-    skin_main_path = os.path.join(config["osu_path"], "Skins", SKIN_FOLDER_NAME)
-    src_path = os.path.join(skin_main_path, "_resolutions", res)
+def _install_assets(skin, source):
+    # Prepare everything before touching the active skin. Keep the originals
+    # outside the staging directory so interrupted recovery cannot delete them.
+    with tempfile.TemporaryDirectory(dir=skin, prefix=".capoo-") as temp:
+        stage = Path(temp)
+        items = sorted(source.iterdir())
+        if not items:
+            raise ValueError("Empty resolution folder")
+        for item in items:
+            if item.name.casefold() == "_resolutions" or item.is_symlink():
+                raise ValueError(f"Unexpected asset: {item.name}")
+            copy = shutil.copytree if item.is_dir() else shutil.copy2
+            copy(item, stage / item.name)
 
-    if not os.path.exists(src_path):
+        parent = skin / "_resolutions" / "_backups"
+        parent.mkdir(exist_ok=True)
+        backup = Path(tempfile.mkdtemp(dir=parent, prefix=source.name + "-"))
+        changed = []
+        try:
+            for item in items:
+                target = skin / item.name
+                saved = backup / item.name
+                if os.path.lexists(target):
+                    os.replace(target, saved)
+                changed.append((target, saved))
+                os.replace(stage / item.name, target)
+        except OSError as error:
+            failures = []
+            for target, saved in reversed(changed):
+                try:
+                    # Only move our own successfully published item back.
+                    if not (stage / target.name).exists():
+                        os.replace(target, stage / target.name)
+                    elif os.path.lexists(target):
+                        raise FileExistsError(target)
+                    if os.path.lexists(saved):
+                        os.replace(saved, target)
+                except OSError:
+                    failures.append(target.name)
+            if failures:
+                raise OSError(f"Restore {failures} from {backup}") from error
+            raise
+        return backup
+
+
+def switch_resolution(res):
+    skin = Path(config["osu_path"]) / "Skins" / SKIN_FOLDER_NAME
+    source = skin / "_resolutions" / res
+    if res not in lang("resolutions").values() or not source.is_dir():
         messagebox.showerror("Error", lang("error").format(res=res))
         return
-
     try:
-        for item in os.listdir(src_path):
-            s = os.path.join(src_path, item)
-            d = os.path.join(skin_main_path, item)
-            if os.path.isdir(s):
-                if os.path.exists(d):
-                    shutil.rmtree(d)
-                shutil.copytree(s, d)
-            else:
-                shutil.copy2(s, d)
-        messagebox.showinfo("Success", lang("success").format(res=res))
-    except Exception as e:
-        messagebox.showerror("Exception", str(e))
+        backup = _install_assets(skin, source)
+    except (OSError, ValueError) as error:
+        messagebox.showerror("Exception", str(error))
+        return
+    messagebox.showinfo("Success", lang("success").format(res=res) + "\n" + lang("backup") + str(backup))
+
 
 def render_ui():
     for widget in root.winfo_children():
@@ -111,7 +186,7 @@ def render_ui():
 def select_and_reload():
     global config
     config = select_osu_path()
-    if not config or not os.path.exists(config["osu_path"]):
+    if not config or not os.path.isdir(os.path.join(config["osu_path"], "Skins")):
         messagebox.showinfo("已取消", lang("cancel_exit"))
         sys.exit(0)
     render_ui()
@@ -140,9 +215,9 @@ def select_language():
 def start_main_program():
     global config, root
     config = load_config()
-    if not config.get("osu_path") or not os.path.exists(config["osu_path"]):
+    if not config.get("osu_path") or not os.path.isdir(os.path.join(config["osu_path"], "Skins")):
         config = select_osu_path()
-        if not config or not os.path.exists(config["osu_path"]):
+        if not config or not os.path.isdir(os.path.join(config["osu_path"], "Skins")):
             messagebox.showinfo("已取消", lang("cancel_exit"))
             sys.exit(0)
 
@@ -159,4 +234,5 @@ def start_main_program():
     render_ui()
     root.mainloop()
 
-select_language()
+if __name__ == "__main__":
+    select_language()
